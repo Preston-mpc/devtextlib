@@ -614,8 +614,8 @@ def _read_gitignore(root: str) -> list[str]:
     """Best-effort: read patterns from a .gitignore at the scan root.
 
     Supports plain globs, directory patterns ("build/"), root-anchored patterns
-    ("/dist") and comments. Negation ("!...") and nested .gitignore files are not
-    honoured; document this limit rather than pretend to full git semantics.
+    ("/dist"), comments and negation ("!..."). The last matching rule wins.
+    Ignored directories are pruned. Nested .gitignore files are not read.
     """
     gi = os.path.join(root, ".gitignore")
     patterns: list[str] = []
@@ -623,7 +623,7 @@ def _read_gitignore(root: str) -> list[str]:
         with open(gi, encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
-                if line and not line.startswith("#") and not line.startswith("!"):
+                if line and not line.startswith("#") and line != "!":
                     patterns.append(line)
     except OSError:
         pass
@@ -633,7 +633,10 @@ def _read_gitignore(root: str) -> list[str]:
 def _gitignored(rel_path: str, patterns: list[str]) -> bool:
     rel = rel_path.replace(os.sep, "/")
     segments = rel.split("/")
-    for pat in patterns:
+    # Check the most recent rule first. gather_targets prunes ignored parents.
+    for rule in reversed(patterns):
+        negated = rule.startswith("!")
+        pat = rule[1:] if negated else rule
         anchored = pat.startswith("/")
         is_dir = pat.endswith("/")
         core = pat.strip("/")
@@ -641,13 +644,13 @@ def _gitignored(rel_path: str, patterns: list[str]) -> bool:
             continue
         if is_dir:  # match any path segment that is this directory
             if core in segments[:-1] or fnmatch.fnmatch(segments[0], core):
-                return True
+                return not negated
         elif anchored or "/" in core:
             if fnmatch.fnmatch(rel, core) or rel.startswith(core + "/"):
-                return True
+                return not negated
         else:  # bare pattern: match the basename, or any path segment
             if any(fnmatch.fnmatch(seg, core) for seg in segments):
-                return True
+                return not negated
     return False
 
 
@@ -1171,6 +1174,17 @@ def run_self_test() -> int:
         gi = gather_targets([scan_dir], recursive=True, respect_gitignore=True)
         check("gitignore skips ignored dir", "gen.py" not in names(gi))
         check("gitignore keeps tracked files", "keep.py" in names(gi))
+
+        with open(os.path.join(scan_dir, ".gitignore"), "w", encoding="utf-8") as fh:
+            fh.write("*.py\n!keep.py\n!skip_me.py\nskip_me.py\n")
+        for recursive in (False, True):
+            gi = gather_targets([scan_dir], recursive=recursive, respect_gitignore=True)
+            check(f"gitignore last match wins (recursive={recursive})", names(gi) == {"keep.py"})
+
+        with open(os.path.join(scan_dir, ".gitignore"), "w", encoding="utf-8") as fh:
+            fh.write("build/\n!build/gen.py\n")
+        gi = gather_targets([scan_dir], recursive=True, respect_gitignore=True)
+        check("cannot negate a file under an ignored parent", names(gi) == {"keep.py", "skip_me.py"})
 
         # -- status command ----------------------------------------------------
         st_dir = os.path.join(tmp, "stat")
