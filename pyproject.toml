@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devtextlib"
+version = "1.1.0"
+description = "Move developer comments out of your source into a sidecar reference file, and back again."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Preston-mpc" }]
+keywords = ["comments", "refactor", "python", "batch", "cli", "developer-tools"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+    "Topic :: Utilities",
+]
+
+# No runtime dependencies: DevTextLib uses only the Python standard library.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Preston-mpc/devtextlib"
+Repository = "https://github.com/Preston-mpc/devtextlib"
+Issues = "https://github.com/Preston-mpc/devtextlib/issues"
+
+[project.scripts]
+devtextlib = "devtextlib:main"
+
+[tool.setuptools]
+py-modules = ["devtextlib"]
