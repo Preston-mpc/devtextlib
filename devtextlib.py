@@ -42,11 +42,12 @@ import io
 import json
 import os
 import re
+import shutil
 import tokenize
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, datetime
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 # --------------------------------------------------------------------------- #
 # Constants
@@ -69,30 +70,23 @@ BAK_SUBDIR = ".bak"
 # A comment that has been replaced looks like `0.1` (after the leader is removed).
 MARKER_RE = re.compile(r"^0\.\d+$")
 
-# Python comments that are really directives / metadata and should be preserved.
+# Python comments that tools read, so removing them would change behaviour.
+_TOOL_DIRECTIVES = r"""(?:
+    (?i:noqa | nosec | nosonar | nosemgrep)\b |
+    type: | pragma\b | pylint: | flake8: | ruff: | mypy: | pyright: | pyre- |
+    pyrefly: | pytype: | ty: | fmt: | yapf\b | isort: | autopep8: | nopep8\b |
+    doctest: | cython: | distutils: | nuitka-project | noinspection\b |
+    codespell: | cspell: | deptry: | skipcq\b
+)"""
 PY_DIRECTIVE_RE = re.compile(
-    r"""^\#\s*
-        (?:
-            ! |                 # shebang
-            -\*- |              # -*- coding: ... -*-
-            coding[:=] |        # coding: utf-8
-            type: |             # type comments
-            noqa |
-            pragma |
-            pylint: |
-            flake8: |
-            mypy: |
-            pyright: |
-            fmt: |
-            yapf |
-            isort: |
-            nopep8 |
-            pyre- |
-            doctest:
-        )
-    """,
+    r"^\#\s*(?: ! | -\*- | coding[:=] | vim: | %% | SPDX- | " + _TOOL_DIRECTIVES + ")",
     re.VERBOSE,
 )
+# Many tools also accept a directive after other text: `# long URL  # noqa: E501`.
+PY_TRAILING_DIRECTIVE_RE = re.compile(r"\#\s*" + _TOOL_DIRECTIVES, re.VERBOSE)
+# Inline script metadata (PEP 723): a `# /// script` ... `# ///` block.
+PY_SCRIPT_BLOCK_RE = re.compile(
+    r"^# /// [a-zA-Z0-9-]+$\n(?:^#(?:| .*)$\n)+^# ///$", re.MULTILINE)
 
 # Reference-file line:  `0.1 - # the original comment text`
 REF_LINE_RE = re.compile(r"^(0\.\d+) - (.*)$")
@@ -169,9 +163,32 @@ def read_text_file(path: str, is_python: bool) -> FileText:
     return FileText(lines=lines, encoding=encoding, terminators=terms)
 
 
+def atomic_write(path: str, data: bytes) -> None:
+    """Write to a temporary file beside `path`, then swap it in, so an interrupted
+    write leaves the existing file untouched."""
+    target = os.path.realpath(path)  # write through symlinks instead of replacing them
+    exists = os.path.exists(target)
+    if exists and not os.access(target, os.W_OK):
+        raise PermissionError(f"file is read-only: {path}")
+    tmp = f"{target}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "xb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if exists:
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_text_file(path: str, ft: FileText) -> None:
-    with open(path, "wb") as fh:
-        fh.write(ft.joined().encode(ft.encoding))
+    atomic_write(path, ft.joined().encode(ft.encoding))
 
 
 # --------------------------------------------------------------------------- #
@@ -207,6 +224,10 @@ def find_py_comments(ft: FileText) -> list[Comment]:
     """Return every `#` comment, using the tokenizer so `#` inside a string is ignored."""
     source = "\n".join(ft.lines) + "\n"
     out: list[Comment] = []
+    script_rows: set[int] = set()
+    for m in PY_SCRIPT_BLOCK_RE.finditer(source):
+        first = source.count("\n", 0, m.start())
+        script_rows.update(range(first, first + m.group().count("\n") + 1))
     try:
         tokens = tokenize.generate_tokens(io.StringIO(source).readline)
         for tok in tokens:
@@ -218,7 +239,9 @@ def find_py_comments(ft: FileText) -> list[Comment]:
             token_text = tok.string
             if token_text.rstrip() in ("#", ""):
                 continue  # empty comment: nothing worth extracting
-            functional = bool(PY_DIRECTIVE_RE.match(token_text))
+            functional = bool(PY_DIRECTIVE_RE.match(token_text)
+                              or PY_TRAILING_DIRECTIVE_RE.search(token_text)
+                              or row in script_rows)
             out.append(Comment(row=row, start=start, end=end, text=token_text,
                                functional=functional, marker=comment_marker(token_text)))
     except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
@@ -307,8 +330,18 @@ def write_reference(ref_file: str, code_name: str, entries: list[tuple[str, str]
     for label, verbatim in entries:
         lines.append(f"{label} - {verbatim}")
     lines.append("")
-    with open(ref_file, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("\n".join(lines))
+    atomic_write(ref_file, "\n".join(lines).encode("utf-8"))
+
+
+def archive_file(path: str) -> str:
+    """Keep a dated copy of a generated file that is about to be replaced."""
+    root, ext = os.path.splitext(path)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest, n = f"{root}.{stamp}{ext}", 2
+    while os.path.exists(dest):
+        dest, n = f"{root}.{stamp}-{n}{ext}", n + 1
+    shutil.copy2(path, dest)
+    return dest
 
 
 def read_reference(ref_file: str) -> dict[str, str]:
@@ -335,6 +368,7 @@ class Result:
     bytes_before: int = 0
     bytes_after: int = 0
     skipped: bool = False  # intentionally left untouched (e.g. already processed)
+    unplaced: list[str] = field(default_factory=list)  # logged comments with no marker left
 
 
 def is_python_file(path: str) -> bool:
@@ -358,10 +392,6 @@ def extract_file(path: str, *, copy: bool, dry_run: bool, backup: bool,
     out_path = output_path_for(path, copy)
     ref_file = ref_path_for(out_path)
 
-    if os.path.exists(ref_file) and not force and not dry_run:
-        return Result(path, True, "already processed; skipped (use --force to pick up new comments)",
-                      skipped=True)
-
     try:
         ft = read_text_file(path, is_py)
     except (OSError, UnicodeDecodeError) as exc:
@@ -378,11 +408,24 @@ def extract_file(path: str, *, copy: bool, dry_run: bool, backup: bool,
     already = [c for c in comments if c.marker]
     targets = [c for c in comments if c.marker is None and (include_directives or not c.functional)]
 
-    # Preserve any existing reference and continue numbering past it, so re-running
-    # on a file that gained new comments appends rather than clobbering or colliding.
+    # A reference is only live while the code still holds its markers. After a restore
+    # it is left over from the previous round, so start again. (With --copy the markers
+    # are in the copy, not in this file, so an existing reference always counts.)
     old_entries: list[tuple[str, str]] = []
+    leftover: list[tuple[str, str]] = []
     if os.path.exists(ref_file):
-        old_entries = list(read_reference(ref_file).items())
+        logged = read_reference(ref_file)
+        if copy or any(c.marker in logged for c in already):
+            old_entries = list(logged.items())
+            if not force and not dry_run:
+                return Result(path, True,
+                              "already processed; skipped (use --force to pick up new comments)",
+                              skipped=True)
+        else:
+            leftover = list(logged.items())
+
+    # Preserve any live reference and continue numbering past it, so re-running
+    # on a file that gained new comments appends rather than clobbering or colliding.
 
     def label_num(label: str) -> int:
         try:
@@ -438,20 +481,32 @@ def extract_file(path: str, *, copy: bool, dry_run: bool, backup: bool,
 
     if backup and not copy:
         backup_file = backup_path_for(path)
-        # Only ever back up once: never overwrite the pristine original with a
-        # file that has already been stripped on an earlier run.
-        if not os.path.exists(backup_file):
+        # While the code holds markers, never overwrite the pristine original with an
+        # already-stripped file. On a fresh round the code is whole again, so refresh
+        # the backup and keep the older version under a dated name.
+        if not old_entries or not os.path.exists(backup_file):
             try:
                 os.makedirs(os.path.dirname(backup_file), exist_ok=True)
-                with open(path, "rb") as src, open(backup_file, "wb") as dst:
-                    dst.write(src.read())
+                with open(path, "rb") as src:
+                    original = src.read()
+                if os.path.exists(backup_file):
+                    with open(backup_file, "rb") as fh:
+                        changed = fh.read() != original
+                    if changed:
+                        archive_file(backup_file)
+                atomic_write(backup_file, original)
             except OSError as exc:
                 return Result(path, False, f"could not write backup: {exc}")
 
     try:
         os.makedirs(os.path.dirname(ref_file), exist_ok=True)
-        write_text_file(out_path, ft)
+        # Keep the old reference if it holds a comment that is no longer in the code.
+        current = {c.text for c in comments}
+        if any(text not in current for _, text in leftover):
+            archive_file(ref_file)
+        # Reference first: if the second write fails, no comment has left the code.
         write_reference(ref_file, os.path.basename(out_path), entries)
+        write_text_file(out_path, ft)
     except OSError as exc:
         return Result(path, False, f"could not write output: {exc}")
 
@@ -487,6 +542,7 @@ def restore_file(path: str, *, dry_run: bool) -> Result:
         return Result(path, False, f"could not read: {exc}")
 
     restored = 0
+    placed: set[str] = set()
     if is_py:
         try:
             comments = find_py_comments(ft)
@@ -502,6 +558,7 @@ def restore_file(path: str, *, dry_run: bool) -> Result:
             for c in sorted(row_comments, key=lambda c: c.start, reverse=True):
                 label = c.text[1:].strip()
                 line = line[:c.start] + mapping[label] + line[c.end:]
+                placed.add(label)
                 restored += 1
             ft.lines[row] = line
     else:
@@ -514,21 +571,31 @@ def restore_file(path: str, *, dry_run: bool) -> Result:
                 continue
             start = len(m.group(1))
             ft.lines[row] = line[:start] + mapping[label]
+            placed.add(label)
             restored += 1
 
     if restored == 0:
         return Result(path, False, "no markers in the file matched the reference")
 
+    unplaced = [label for label in mapping if label not in placed]
+    note = ""
+    if unplaced:
+        shown = ", ".join(unplaced[:10]) + (", ..." if len(unplaced) > 10 else "")
+        ref_rel = os.path.join(DEVLOGS_DIR, LOGS_SUBDIR, os.path.basename(ref_file))
+        note = (f"; {len(unplaced)} not restored because the marker is gone from the code: "
+                f"{shown} (text still in {ref_rel})")
+
     if dry_run:
-        return Result(path, True, f"would restore {restored} comment(s)", extracted=restored)
+        return Result(path, True, f"would restore {restored} comment(s){note}",
+                      extracted=restored, unplaced=unplaced)
 
     try:
         write_text_file(path, ft)
-    except OSError as exc:
+    except (OSError, UnicodeEncodeError) as exc:
         return Result(path, False, f"could not write output: {exc}")
 
-    return Result(path, True, f"restored {restored} comment(s) into {os.path.basename(path)}",
-                  extracted=restored)
+    return Result(path, True, f"restored {restored} comment(s) into {os.path.basename(path)}{note}",
+                  extracted=restored, unplaced=unplaced)
 
 
 # --------------------------------------------------------------------------- #
@@ -663,6 +730,7 @@ def _print_results(results: list[Result], verb: str, *,
                 "path": r.path, "status": _result_status(r), "message": r.message,
                 "extracted": r.extracted,
                 "bytes_before": r.bytes_before, "bytes_after": r.bytes_after,
+                "unplaced": r.unplaced,
             } for r in results],
             "summary": {"ok": len(ok), "skipped": len(skipped), "failed": len(failed),
                         "comments": total_extracted, "bytes_saved": saved},
@@ -670,9 +738,9 @@ def _print_results(results: list[Result], verb: str, *,
         return 0 if not failed else 1
 
     for r in results:
-        if quiet and r.ok and not r.skipped:
-            continue  # quiet hides routine successes, keeps skips and failures
-        tag = "FAIL" if not r.ok else ("SKIP" if r.skipped else "OK  ")
+        if quiet and r.ok and not r.skipped and not r.unplaced:
+            continue  # quiet hides routine successes, keeps skips, warnings and failures
+        tag = "FAIL" if not r.ok else "SKIP" if r.skipped else "WARN" if r.unplaced else "OK  "
         print(f"  [{tag}] {r.path}: {r.message}")
 
     print()
@@ -721,16 +789,16 @@ def cmd_restore(args: argparse.Namespace) -> int:
     return _print_results(results, "Restore", as_json=args.json, quiet=args.quiet)
 
 
-def _count_comments(path: str) -> tuple[int | None, int]:
-    """Return (unextracted developer comments, markers) currently in a file.
+def _count_comments(path: str) -> tuple[int | None, list[str]]:
+    """Return (unextracted developer comments, marker labels) currently in a file.
     The first value is None if the file cannot be read/parsed."""
     is_py = is_python_file(path)
     try:
         ft = read_text_file(path, is_py)
         comments = find_comments(ft, is_py)
     except (OSError, UnicodeDecodeError, ValueError):
-        return None, 0
-    markers = sum(1 for c in comments if c.marker)
+        return None, []
+    markers = [c.marker for c in comments if c.marker]
     present = sum(1 for c in comments if c.marker is None and not c.functional)
     return present, markers
 
@@ -755,12 +823,14 @@ def collect_status(paths: list[str], recursive: bool, excludes: list[str],
         if not (os.path.isfile(path) and is_supported(path)):
             continue
         ref = ref_path_for(path)
-        extracted = os.path.exists(ref)
-        logged = len(read_reference(ref)) if extracted else 0
         has_backup = os.path.exists(backup_path_for(path))
         present, markers = _count_comments(path)
+        # A reference left over after a restore does not make a file extracted.
+        entries = read_reference(ref) if os.path.exists(ref) else {}
+        extracted = bool(entries) and (present is None or any(m in entries for m in markers))
+        logged = len(entries) if extracted else 0
         files.append({"path": path, "extracted": extracted, "logged": logged,
-                      "backup": has_backup, "present": present, "markers": markers})
+                      "backup": has_backup, "present": present, "markers": len(markers)})
 
     orphans: list[dict] = []
     for item in paths:
@@ -1123,6 +1193,90 @@ def run_self_test() -> int:
         _, orphans2 = collect_status([st_dir], True, [], False)
         check("status detects orphaned reference",
               any(os.path.basename(o["expected_code"]) == "done.py" for o in orphans2))
+
+        # -- comments that tools read stay in place ----------------------------
+        def put(name: str, text: str) -> str:
+            path = os.path.join(tmp, name)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            return path
+
+        def get(path: str) -> str:
+            with open(path, encoding="utf-8", newline="") as fh:
+                return fh.read()
+
+        def run(path: str, **kw: bool) -> Result:
+            opts = dict(copy=False, dry_run=False, backup=True,
+                        include_directives=False, force=False)
+            return extract_file(path, **{**opts, **kw})
+
+        block = '# /// script\n# dependencies = ["requests"]\n#\n# ///\n'
+        tools = put("tools.py", block + "import a  # ruff: noqa\nb = 1  # nosec B101\n"
+                    "c = 1  # NOQA\nd = 1  # long link  # noqa: E501\n# %% cell\n"
+                    "e = 1  # just a note\n")
+        before = get(tools)
+        res = run(tools)
+        check("tool directives stay, plain note goes", res.extracted == 1
+              and get(tools) == before.replace("# just a note", "# 0.1"))
+        restore_file(tools, dry_run=False)
+        run(tools, include_directives=True)
+        check("--include-directives still takes them", "nosec" not in get(tools))
+        restore_file(tools, dry_run=False)
+        check("directives round-trip identical", get(tools) == before)
+
+        # -- extract again after a restore -------------------------------------
+        cyc = put("cycle.py", "a = 1  # one\n")
+        run(cyc)
+        restore_file(cyc, dry_run=False)
+        files, _ = collect_status([cyc], False, [], False)
+        check("status: restored file is not extracted", not files[0]["extracted"])
+        put("cycle.py", "a = 2  # changed\n")
+        res = run(cyc)
+        check("extract works again after restore", res.extracted == 1 and not res.skipped)
+        check("second round starts a new reference",
+              read_reference(ref_path_for(cyc)) == {"0.1": "# changed"})
+        check("second round refreshes the backup",
+              get(backup_path_for(cyc)) == "a = 2  # changed\n")
+        old_baks = [f for f in os.listdir(os.path.dirname(backup_path_for(cyc)))
+                    if f.startswith("cycle.py.") and f != "cycle.py.bak"]
+        old_refs = [f for f in os.listdir(os.path.dirname(ref_path_for(cyc)))
+                    if f.startswith("cycle.py.") and f != "cycle.py" + REF_SUFFIX]
+        check("older backup and reference are kept", len(old_baks) == 1 and len(old_refs) == 1)
+        _, orphans = collect_status([tmp], False, [], False)
+        check("dated references are not orphans",
+              not any("cycle" in o["reference"] for o in orphans))
+
+        # -- restore reports comments it could not place -----------------------
+        for name, src in (("lost.py", "a = 1  # one\nb = 2  # two\n"),
+                          ("lost.bat", "REM one\nREM two\n")):
+            lost = put(name, src)
+            run(lost)
+            put(name, get(lost).split("\n", 1)[1])
+            res = restore_file(lost, dry_run=False)
+            check(f"{name}: missing marker reported",
+                  res.ok and res.unplaced == ["0.1"] and "0.1" in res.message)
+        check("full restore reports nothing missing",
+              run(cyc).ok and restore_file(cyc, dry_run=False).unplaced == [])
+
+        # -- a failed write leaves the source file alone -----------------------
+        safe = put("safe.py", "a = 1  # one\n")
+        real_replace = os.replace
+
+        def fail_on_source(src: str, dst: str) -> None:
+            if os.path.basename(dst) == "safe.py":
+                raise OSError("simulated failure")
+            real_replace(src, dst)
+
+        os.replace = fail_on_source  # type: ignore[assignment]
+        try:
+            res = run(safe)
+        finally:
+            os.replace = real_replace
+        check("failed write is reported", not res.ok)
+        check("failed write leaves source intact", get(safe) == "a = 1  # one\n")
+        check("failed write leaves no temp file",
+              not any(f.endswith(".tmp") for f in os.listdir(tmp)))
+        check("extract succeeds after a failed write", run(safe).extracted == 1)
 
         # -- parser builds and exposes --version ------------------------------
         prog = build_parser()

@@ -4,9 +4,27 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
 
-**Lift the developer comments out of a source file into a tidy reference document, leaving a short numbered marker in their place — then put them back whenever you like, byte-for-byte.**
+**Read the code without the commentary, then put every comment back exactly where it was.**
 
-The code stays shorter and easier to skim; every comment lives one click away in a companion file and is never lost. Pure Python standard library, no dependencies.
+DevTextLib moves the comments in Python and batch files into a separate reference file and leaves a
+short numbered marker behind. One command puts them all back, byte for byte.
+
+![The extract command replaces the comments in inventory.py with numbered markers and lists them in a reference file, then restore puts them back](images/demo.gif)
+
+## When it helps
+
+- **Reading heavily commented code:** follow the logic first, and look up a note by its number when you need it.
+- **Reviewing the comments themselves:** see every note in a file as one list.
+- **Sharing or pasting code without internal notes:** use `--copy` to make a stripped version and leave your file alone. Docstrings and tool directives stay in.
+
+It isn't a minifier. The gain depends on how much commentary there is, and a file with only very
+short comments can even grow, because a marker such as `# 0.12` takes space too.
+
+**Tested on real code:** run over 689 files from the Python 3.14 standard library (56,294 comments),
+every file was restored byte for byte, and the code between the comments never changed. With the
+comments out, those files were 11% smaller overall.
+
+Pure Python standard library, no dependencies.
 
 ---
 
@@ -91,7 +109,7 @@ devtextlib status src/ -r --json               # machine-readable
 | `--exclude GLOB` | all | skip paths matching this glob (repeatable) |
 | `--respect-gitignore` | all | skip files ignored by a `.gitignore` in the scanned folder |
 | `--json` | all | machine-readable output |
-| `-q`, `--quiet` | all | print only skips, failures and the summary |
+| `-q`, `--quiet` | all | print only skips, warnings, failures and the summary |
 | `--copy` | extract | write `<name>.stripped<ext>` instead of editing the original |
 | `--no-backup` | extract | don't write a `.bak` (ignored with `--copy`) |
 | `--dry-run` | extract/restore | report without writing anything |
@@ -119,14 +137,16 @@ The reference file is both human-readable and the source of truth for `restore`.
 
 - **Reversible and byte-exact.** `restore` reproduces the original to the byte, including
   mixed/`CRLF`/`LF` line endings and UTF-8 BOMs.
-- **Your original is backed up once.** The `.bak` is written on the first extract and never
-  overwritten, so a stripped file can't clobber the pristine copy.
+- **Your original is backed up.** The `.bak` is never overwritten by a stripped file. If you
+  restore, edit and extract again, the backup is refreshed and the older one kept under a dated name.
 - **Re-runs are safe and idempotent.** Markers (`# 0.3`) are recognised and never
   re-extracted. A plain re-run is skipped; `--force` on an unchanged file is a no-op;
   `--force` after you've added new comments *appends* them with fresh numbers and keeps the
   old reference intact.
-- **Nothing is written unless it can all be written.** Files that can't be parsed are
-  reported and skipped, never half-edited.
+- **No half-written files.** Each file is written to a temporary file and then swapped in, and the
+  comments are saved before the code is touched. Files that can't be parsed are reported and left alone.
+- **No silent losses.** If you delete a line that held a marker, `restore` warns you which comment
+  had nowhere to go. Its text stays in the reference file.
 
 ### Functional comments are left alone
 
@@ -135,8 +155,11 @@ because removing them can change behaviour:
 
 - shebangs (`#!/usr/bin/env python3`)
 - encoding declarations (`# -*- coding: utf-8 -*-`)
-- directives: `# type:`, `# noqa`, `# pragma`, `# pylint:`, `# flake8:`, `# mypy:`,
-  `# fmt:`, `# yapf`, `# isort:`, and similar
+- linter, type-checker and formatter directives: `# type:`, `# noqa`, `# ruff:`, `# pylint:`,
+  `# mypy:`, `# pyright:`, `# fmt:`, `# isort:`, `# pragma`, and similar, including after other
+  text (`# long URL  # noqa: E501`)
+- security-scanner directives: `# nosec`, `# nosemgrep`, `# NOSONAR`
+- inline script metadata (`# /// script` blocks), `# %%` cell markers and `# SPDX-` license tags
 
 Pass `--include-directives` if you want those extracted too.
 
@@ -160,7 +183,7 @@ python devtextlib.py --self-test
 
 It creates temporary files and verifies extract/restore round-trips byte-for-byte across
 Python and batch, newline/BOM handling, directive preservation, copy/dry-run modes,
-idempotent re-runs, scan filters and the `status` command. CI runs it on Linux, macOS and
+idempotent re-runs, repeat extracts, failed writes, scan filters and the `status` command. CI runs it on Linux, macOS and
 Windows across Python 3.9–3.13.
 
 ## Roadmap

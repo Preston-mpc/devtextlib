@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-30
+
+### Fixed
+- Comments that tools read are no longer extracted by default: `# ruff:`, `# nosec`,
+  `# nosemgrep`, `# NOSONAR`, upper-case `# NOQA`, `# /// script` blocks, `# %%` cells,
+  `# SPDX-` tags and others, including directives that follow other text.
+- `extract` works again on a file that was restored and edited, instead of reporting
+  "already processed", and `status` no longer calls a restored file extracted.
+- `restore` warns when a logged comment has no marker left in the code, instead of
+  dropping it silently. `--json` lists these under `unplaced`.
+- Files are written to a temporary file and swapped in, so an interrupted write cannot
+  damage the source. The reference is saved before the code is changed.
+
+### Changed
+- A fresh extract after a restore refreshes the backup. The older backup, and any
+  reference holding comments no longer in the code, are kept under dated names.
+- README: clearer introduction, a demo and results from the Python standard library.
+
 ## [1.1.0] - 2026-12-07
 
 ### Added
