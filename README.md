@@ -196,8 +196,9 @@ Windows across Python 3.9–3.13.
 ## Notes & limits
 
 - `--respect-gitignore` is best-effort: it reads the `.gitignore` at the scanned root and
-  supports plain globs, directory patterns and root-anchored patterns. It does not honour
-  negation (`!`) or nested `.gitignore` files.
+  supports plain globs, directory patterns, root-anchored patterns and negation (`!`).
+  The last matching rule wins. Files inside ignored directories stay ignored even if a later
+  rule names the file. Nested `.gitignore` files are not read.
 - Batch inline comments (e.g. `cmd & REM ...`) are not detected; only full-line `REM`/`::`.
 
 ## License
