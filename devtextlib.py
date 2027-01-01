@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DevTextLib - move developer comments out of .py / .bat scripts into a sidecar
+"""DevTextLib - move developer comments out of Python, batch and C files into a sidecar
 reference file, replacing each comment in the code with a short marker (0.1, 0.2, ...).
 
 The goal is smaller code files that are easier to skim, while keeping every comment
@@ -17,6 +17,7 @@ Supported comment kinds:
   * Python (.py) : `#` comments  (detected with the stdlib tokenizer, so a `#`
                    inside a string or f-string is never mistaken for a comment).
   * Batch  (.bat/.cmd) : full-line `REM ...` and leading `:: ...` comments.
+  * C      (.c/.h) : standalone `// ...` comments.
 
 Functional comments that affect tooling or runtime are left in place by default
 (shebangs, encoding declarations, `# type:`, `# noqa`, `# pylint:`, `# fmt:`, etc.);
@@ -55,6 +56,7 @@ __version__ = "1.1.1"
 
 PY_EXTS = {".py", ".pyw"}
 BAT_EXTS = {".bat", ".cmd"}
+C_EXTS = {".c", ".h"}
 REF_SUFFIX = ".comments.md"
 BACKUP_SUFFIX = ".bak"
 COPY_TAG = ".stripped"
@@ -90,6 +92,16 @@ PY_SCRIPT_BLOCK_RE = re.compile(
 
 # Reference-file line:  `0.1 - # the original comment text`
 REF_LINE_RE = re.compile(r"^(0\.\d+) - (.*)$")
+
+# C: recognise comment openers and quotes. Skip numbers so C23 digit separators
+# (e.g. 1'000) cannot start a character literal. Shared headers can also
+# contain raw strings with their own closing delimiter.
+C_TOKEN_RE = re.compile(r"""//|/\*|\b[0-9][\w.']*|R"([^\s()\\]{0,16})\(|["']""")
+C_DIRECTIVE_RE = re.compile(
+    r"\b(?:NOLINT(?:NEXTLINE|BEGIN|END)?\b|clang-format\b|SPDX-|"
+    r"IWYU pragma:|cppcheck-suppress\b|NOSONAR\b|(?:LCOV|GCOV)_EXCL_)",
+    re.IGNORECASE,
+)
 
 # Batch: a full-line comment (indentation + REM/:: + rest).
 BAT_REM_RE = re.compile(r"^(\s*)(rem)(?=\s|$)(.*)$", re.IGNORECASE)
@@ -206,13 +218,13 @@ class Comment:
 
 
 def comment_marker(token_text: str) -> str | None:
-    """If a comment token is one we previously wrote (`# 0.3`, `REM 0.3`, `:: 0.3`),
+    """If a comment token is one we previously wrote (`# 0.3`, `REM 0.3`, `:: 0.3`, `// 0.3`),
     return its label ("0.3"); otherwise None. Used to make re-runs idempotent."""
     body = token_text
     low = body.lstrip().lower()
     if low.startswith("rem"):
         body = body.lstrip()[3:]
-    elif low.startswith("::"):
+    elif low.startswith(("::", "//")):
         body = body.lstrip()[2:]
     elif body.lstrip().startswith("#"):
         body = body.lstrip()[1:]
@@ -273,8 +285,64 @@ def find_bat_comments(ft: FileText) -> list[Comment]:
     return out
 
 
-def find_comments(ft: FileText, is_python: bool) -> list[Comment]:
-    return find_py_comments(ft) if is_python else find_bat_comments(ft)
+def find_c_comments(ft: FileText) -> list[Comment]:
+    """Return only standalone // comments outside literals and block comments."""
+    out: list[Comment] = []
+    parts: list[str] = []
+    end = ""  # closing quote or */ if a literal or block is still open
+    for row, line in enumerate(ft.lines):
+        # C splices lines before recognising comments. Scan the joined line (even
+        # a /* can be split in two), but never edit any of its physical lines.
+        stripped = line.rstrip(" \t\v\f")
+        if stripped.endswith("??/"):
+            # Whether this becomes a backslash depends on the compiler mode.
+            raise ValueError("ambiguous C line continuation (??/ trigraph)")
+        if stripped.endswith("\\"):
+            parts.append(stripped[:-1])
+            continue
+        if parts:
+            parts.append(line)
+            line = "".join(parts)
+            parts.clear()
+        elif not end:
+            token = line.lstrip(" \t\v\f")
+            if token.startswith("//"):
+                if token[2:].strip():
+                    out.append(Comment(row, len(line) - len(token), len(line), token,
+                                       functional=bool(C_DIRECTIVE_RE.search(token)),
+                                       marker=comment_marker(token)))
+                continue
+
+        col = 0
+        while col < len(line):
+            if end:
+                if end in ("'", '"') and line[col] == "\\":
+                    col += 2  # escaped quote or backslash
+                elif line.startswith(end, col):
+                    col += len(end)
+                    end = ""
+                else:
+                    col += 1
+                continue
+            match = C_TOKEN_RE.search(line, col)
+            if not match or match[0] == "//":
+                break  # nothing else on this line can open a block
+            if match[0] == "/*":
+                end = "*/"
+            elif match[1] is not None:
+                end = ')' + match[1] + '"'
+            elif match[0] in ("'", '"'):
+                end = match[0]
+            col = match.end()
+    return out
+
+
+def find_comments(ft: FileText, path: str) -> list[Comment]:
+    if is_python_file(path):
+        return find_py_comments(ft)
+    if is_c_file(path):
+        return find_c_comments(ft)
+    return find_bat_comments(ft)
 
 
 # --------------------------------------------------------------------------- #
@@ -375,8 +443,12 @@ def is_python_file(path: str) -> bool:
     return os.path.splitext(path)[1].lower() in PY_EXTS
 
 
+def is_c_file(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in C_EXTS
+
+
 def is_supported(path: str) -> bool:
-    return os.path.splitext(path)[1].lower() in (PY_EXTS | BAT_EXTS)
+    return os.path.splitext(path)[1].lower() in (PY_EXTS | BAT_EXTS | C_EXTS)
 
 
 def output_path_for(code_path: str, copy: bool) -> str:
@@ -400,7 +472,7 @@ def extract_file(path: str, *, copy: bool, dry_run: bool, backup: bool,
     bytes_before = len(ft.joined().encode(ft.encoding))
 
     try:
-        comments = find_comments(ft, is_py)
+        comments = find_comments(ft, path)
     except ValueError as exc:
         return Result(path, False, str(exc))
 
@@ -465,7 +537,12 @@ def extract_file(path: str, *, copy: bool, dry_run: bool, backup: bool,
         line = ft.lines[row]
         for c in sorted(row_comments, key=lambda c: c.start, reverse=True):
             label = label_for[id(c)]
-            token = py_marker_token(label) if is_py else bat_marker_token(c.text, label)
+            if is_py:
+                token = py_marker_token(label)
+            elif c.text.startswith("//"):
+                token = f"// {label}"
+            else:
+                token = bat_marker_token(c.text, label)
             line = line[:c.start] + token + line[c.end:]
         ft.lines[row] = line
 
@@ -543,20 +620,19 @@ def restore_file(path: str, *, dry_run: bool) -> Result:
 
     restored = 0
     placed: set[str] = set()
-    if is_py:
+    if is_py or is_c_file(path):
         try:
-            comments = find_py_comments(ft)
+            comments = find_comments(ft, path)
         except ValueError as exc:
             return Result(path, False, str(exc))
         by_row: dict[int, list[Comment]] = {}
         for c in comments:
-            after_hash = c.text[1:].strip()
-            if MARKER_RE.match(after_hash) and after_hash in mapping:
+            if c.marker in mapping:
                 by_row.setdefault(c.row, []).append(c)
         for row, row_comments in by_row.items():
             line = ft.lines[row]
             for c in sorted(row_comments, key=lambda c: c.start, reverse=True):
-                label = c.text[1:].strip()
+                label = c.marker
                 line = line[:c.start] + mapping[label] + line[c.end:]
                 placed.add(label)
                 restored += 1
@@ -758,7 +834,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     targets = gather_targets(args.paths, args.recursive,
                              excludes=args.exclude, respect_gitignore=args.respect_gitignore)
     if not targets:
-        print("No .py or .bat files to process.")
+        print("No Python, batch or C files to process.")
         return 1
     results = []
     for path in targets:
@@ -766,7 +842,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             results.append(Result(path, False, "not found"))
             continue
         if not is_supported(path):
-            results.append(Result(path, False, "unsupported file type (need .py/.pyw/.bat/.cmd)"))
+            results.append(Result(path, False, "unsupported file type (need .py/.pyw/.bat/.cmd/.c/.h)"))
             continue
         results.append(extract_file(
             path, copy=args.copy, dry_run=args.dry_run, backup=not args.no_backup,
@@ -795,7 +871,7 @@ def _count_comments(path: str) -> tuple[int | None, list[str]]:
     is_py = is_python_file(path)
     try:
         ft = read_text_file(path, is_py)
-        comments = find_comments(ft, is_py)
+        comments = find_comments(ft, path)
     except (OSError, UnicodeDecodeError, ValueError):
         return None, []
     markers = [c.marker for c in comments if c.marker]
@@ -854,7 +930,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         return 0
 
     if not files and not orphans:
-        print("No .py or .bat files found.")
+        print("No Python, batch or C files found.")
         return 0
 
     for f in files:
@@ -887,7 +963,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="devtextlib",
-        description="Move developer comments out of .py/.bat scripts into a reference file.",
+        description="Move developer comments out of Python, batch and C files into a reference file.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Examples")[-1] if "Examples" in __doc__ else None,
     )
@@ -1223,6 +1299,57 @@ def run_self_test() -> int:
         check("--include-directives still takes them", "nosec" not in get(tools))
         restore_file(tools, dry_run=False)
         check("directives round-trip identical", get(tools) == before)
+
+        # -- C full-line comments only -----------------------------------------
+        for name, nl in (("sample.c", "\n"), ("sample.h", "\r\n")):
+            src = nl.join([
+                "// SPDX-License-Identifier: MIT",
+                "// clang-format off",
+                "// NOLINT",
+                "// NOLINTNEXTLINE(readability-*)",
+                'const char *s = "quote \\" /*"; // inline /*',
+                "char c = '\\'';",
+                "\t// first note  ",
+                "int n = 1'000; /* block",
+                "// 0.1",
+                "// end */ int m;",
+                "// continued \\",
+                "// still part of it",
+                'const char *t = "text\\',
+                '// 0.1";',
+                "#ifdef __cplusplus",
+                'const char *raw = R"tag(an embedded "',
+                '// 0.1',
+                ')tag";',
+                "#endif",
+                "/\\",
+                "* split block",
+                "// still inside */",
+                "//",
+                "// last note",
+            ])
+            path = put(name, src)
+            expected = src.replace("// first note  ", "// 0.1").replace("// last note", "// 0.2")
+            check(f"{name}: discovered", path in gather_targets([tmp], False))
+            check(f"{name}: pending", _count_comments(path) == (2, []))
+            res = run(path)
+            check(f"{name}: only plain comments extracted",
+                  res.ok and res.extracted == 2 and get(path) == expected)
+            files, _ = collect_status([path], False, [], False)
+            check(f"{name}: status", len(files) == 1 and files[0]["extracted"]
+                  and files[0]["present"] == 0 and files[0]["markers"] == files[0]["logged"] == 2)
+            check(f"{name}: repeat extract is safe", run(path).skipped
+                  and run(path, force=True).extracted == 0 and get(path) == expected)
+            res = restore_file(path, dry_run=False)
+            with open(path, "rb") as fh:
+                check(f"{name}: byte-exact restore",
+                      res.ok and res.extracted == 2 and fh.read() == src.encode("utf-8"))
+            check(f"{name}: include directives", run(path, include_directives=True).extracted == 6)
+
+        ambiguous = "// legacy continuation ??/\nint n;\n"
+        path = put("trigraph.c", ambiguous)
+        check("ambiguous C continuation leaves source intact",
+              not run(path).ok and get(path) == ambiguous and not os.path.exists(ref_path_for(path)))
 
         # -- extract again after a restore -------------------------------------
         cyc = put("cycle.py", "a = 1  # one\n")

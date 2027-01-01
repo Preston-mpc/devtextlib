@@ -6,7 +6,7 @@
 
 **Read the code without the commentary, then put every comment back exactly where it was.**
 
-DevTextLib moves the comments in Python and batch files into a separate reference file and leaves a
+DevTextLib moves the comments in Python, batch and C files into a separate reference file and leaves a
 short numbered marker behind. One command puts them all back, byte for byte.
 
 ![The extract command replaces the comments in inventory.py with numbered markers and lists them in a reference file, then restore puts them back](images/demo.gif)
@@ -160,6 +160,7 @@ because removing them can change behaviour:
   text (`# long URL  # noqa: E501`)
 - security-scanner directives: `# nosec`, `# nosemgrep`, `# NOSONAR`
 - inline script metadata (`# /// script` blocks), `# %%` cell markers and `# SPDX-` license tags
+- C tool directives such as `// NOLINTNEXTLINE`, `// clang-format off` and `// SPDX-License-Identifier:`
 
 Pass `--include-directives` if you want those extracted too.
 
@@ -169,8 +170,14 @@ Pass `--include-directives` if you want those extracted too.
 | --- | --- | --- |
 | Python | `.py`, `.pyw` | `#` line comments, via the standard-library tokenizer — a `#` inside a string or f-string is never mistaken for a comment |
 | Batch | `.bat`, `.cmd` | full-line `REM ...` and leading `:: ...` |
+| C | `.c`, `.h` | full-line `// ...` comments only |
 
-More languages (JS/TS, C/C++/Java/Go/Rust, shell, SQL, CSS, HTML, PowerShell) are on the
+C files keep inline comments, `/* ... */` blocks and all lines joined by a trailing backslash.
+A full-line `//` within a block or a continued string stays in place too.
+If a line ends in `??/`, DevTextLib reports the file and leaves it alone because
+some compilers interpret this sequence as a backslash.
+
+More languages (JS/TS, C++/Java/Go/Rust, shell, SQL, CSS, HTML, PowerShell) are on the
 roadmap — see [below](#roadmap).
 
 ## Development
@@ -182,7 +189,7 @@ python devtextlib.py --self-test
 ```
 
 It creates temporary files and verifies extract/restore round-trips byte-for-byte across
-Python and batch, newline/BOM handling, directive preservation, copy/dry-run modes,
+Python, batch and C, newline/BOM handling, directive preservation, copy/dry-run modes,
 idempotent re-runs, repeat extracts, failed writes, scan filters and the `status` command. CI runs it on Linux, macOS and
 Windows across Python 3.9–3.13.
 
